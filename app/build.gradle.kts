@@ -15,11 +15,11 @@ if (beams) apply(plugin = "com.google.gms.google-services")
 
 android {
     namespace = "com.appforge.shell"
-    compileSdk = 34
+    compileSdk = 35
     defaultConfig {
         applicationId = af.getProperty("applicationId", "com.appforge.demo")
         minSdk = 24
-        targetSdk = 34
+        targetSdk = 35
         versionCode = af.getProperty("versionCode", "1").toInt()
         versionName = af.getProperty("versionName", "1.0.0")
     }

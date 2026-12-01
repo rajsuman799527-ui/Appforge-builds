@@ -53,6 +53,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.webkit.WebViewAssetLoader
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
@@ -400,13 +401,15 @@ class MainActivity : AppCompatActivity() {
             web.isHapticFeedbackEnabled = false
         }
         web.addJavascriptInterface(Bridge(), "AppForgeNative")
+        // Phase 2 secure bridge: only bundled app files (appassets origin) can call native modules.
+        if (sec("offline").optString("mode") == "html") SecureBridge.install(this, web, sec("native"))
         if (sec("native").optBoolean("bridge", false)) web.addJavascriptInterface(AppBridgeNative(this, cfg) { bridgeTrusted }, "AppBridgeNative")
         val docStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         if (docStart && injectStart.isNotBlank()) WebViewCompat.addDocumentStartJavaScript(web, injectStart, setOf("*"))
 
         web.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                if (ownOn && request.url.host == "appassets.androidplatform.net") return ownResponse(request.url)
+                if (ownOn) ownLoader?.shouldInterceptRequest(request.url)?.let { return it }
                 if (bundleFiles != null && request.method == "GET") return bundledResponse(request.url)
                 return offlineCache?.intercept(request, false)
             }
@@ -550,6 +553,10 @@ class MainActivity : AppCompatActivity() {
     // Bundled site: the whole website was crawled at build time and packed in assets/appforge/site.
     private fun loadBundle() {
         ownOn = sec("offline").optString("mode") == "html"
+        if (ownOn) ownLoader = WebViewAssetLoader.Builder()
+            .setDomain("appassets.androidplatform.net")
+            .addPathHandler("/", WebViewAssetLoader.PathHandler { path -> wwwResponse(path) })
+            .build()
         if (sec("offline").optString("mode") != "bundled") return
         try {
             val root = JSONObject(asset("appforge/site/manifest.json"))
@@ -598,15 +605,12 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Later", null).show()
     }
 
-    // Own HTML: the uploaded site lives in assets/appforge/own and opens from https://appassets.androidplatform.net/own/
-    private fun ownResponse(uri: Uri): WebResourceResponse? {
-        val p = uri.path ?: return null
-        if (!p.startsWith("/own")) return null
-        var rel = p.removePrefix("/own").trimStart('/')
-        if (rel.isEmpty() || rel.endsWith("/")) rel += "index.html"
-        if (rel.contains("..")) return null
-        val ext = rel.substringAfterLast('.', "").lowercase()
-        val mime = when (ext) {
+    // App files: bundled in assets/www and served by AndroidX WebViewAssetLoader from https://appassets.androidplatform.net/
+    // (a real https origin, so localStorage/IndexedDB work, root-relative paths resolve and data survives app updates).
+    private var ownLoader: WebViewAssetLoader? = null
+
+    private fun mimeFor(ext: String): String {
+        return when (ext) {
             "html", "htm" -> "text/html"
             "css" -> "text/css"
             "js", "mjs" -> "text/javascript"
@@ -633,13 +637,31 @@ class MainActivity : AppCompatActivity() {
             "pdf" -> "application/pdf"
             else -> "application/octet-stream"
         }
-        val textual = mime.startsWith("text/") || mime.contains("json") || mime.contains("xml") || mime.contains("javascript") || mime.contains("svg")
-        val headers = mapOf("Access-Control-Allow-Origin" to "*", "Cache-Control" to "no-cache")
-        return try {
-            WebResourceResponse(mime, if (textual) "utf-8" else null, 200, "OK", headers, assets.open("appforge/own/" + rel))
-        } catch (e: Exception) {
-            WebResourceResponse("text/plain", "utf-8", 404, "Not Found", headers, java.io.ByteArrayInputStream(ByteArray(0)))
+    }
+
+    private fun wwwOpen(rel: String): java.io.InputStream? = try { assets.open("www/" + rel) } catch (e: Exception) { null }
+
+    private fun wwwResponse(path: String): WebResourceResponse {
+        val own = sec("offline").optJSONObject("own") ?: JSONObject()
+        val start = own.optString("startPage", "index.html").ifBlank { "index.html" }
+        val spa = own.optBoolean("spa", true)
+        var rel = path.trimStart('/')
+        if (rel.isEmpty() || rel.endsWith("/")) rel += if (rel.isEmpty()) start else "index.html"
+        val headers = mapOf("Cache-Control" to "no-cache")
+        if (rel.split('/').any { it == ".." }) return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", headers, java.io.ByteArrayInputStream(ByteArray(0)))
+        val last = rel.substringAfterLast('/')
+        val candidates = mutableListOf(rel)
+        if (!last.contains('.')) { candidates.add("$rel/index.html"); candidates.add("$rel.html") }
+        // SPA routing: an unknown route like /settings/profile opens the start page and the JS router takes over.
+        if (spa && !last.contains('.')) candidates.add(start)
+        for (c in candidates) {
+            val stream = wwwOpen(c) ?: continue
+            val mime = mimeFor(c.substringAfterLast('.', "").lowercase())
+            val textual = mime.startsWith("text/") || mime.contains("json") || mime.contains("xml") || mime.contains("javascript") || mime.contains("svg")
+            return WebResourceResponse(mime, if (textual) "utf-8" else null, 200, "OK", headers, stream)
         }
+        return WebResourceResponse("text/html", "utf-8", 404, "Not Found", headers,
+            java.io.ByteArrayInputStream(("<h3 style=\"font-family:sans-serif\">File not found in the app: /" + rel + "</h3>").toByteArray()))
     }
 
     private fun bundledResponse(uri: Uri): WebResourceResponse? {
@@ -801,6 +823,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openExternal(url: String) {
+        val u = Uri.parse(url)
+        if ((u.scheme == "http" || u.scheme == "https") && !online()) {
+            AlertDialog.Builder(this).setTitle("You're offline")
+                .setMessage("This link opens in your browser and needs an internet connection.")
+                .setPositiveButton("Open anyway") { _, _ -> launchExternal(url) }
+                .setNegativeButton("Cancel", null).show()
+            return
+        }
+        launchExternal(url)
+    }
+
+    private fun launchExternal(url: String) {
         try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: Exception) {
             Toast.makeText(this, "No app can open this link", Toast.LENGTH_SHORT).show()
         }
@@ -877,6 +911,8 @@ class MainActivity : AppCompatActivity() {
                 val pw = popup
                 if (pw != null && popupFrame != null) { if (pw.canGoBack()) pw.goBack() else closePopup(); return }
                 if (web.canGoBack() && !showingError) { web.goBack(); return }
+                // As the home app, back on the first page must never leave the home screen.
+                if (sec("offline").optString("mode") == "html" && sec("native").optJSONObject("modules")?.optBoolean("launcher") == true) return
                 when (nav.optString("backBehavior", "history")) {
                     "doubleExit" -> {
                         val now = System.currentTimeMillis()

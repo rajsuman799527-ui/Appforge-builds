@@ -175,6 +175,13 @@ for raw_perm in (nat.get("customPermissions") or [])[:30]:
         print("::warning::Skipped invalid permission name: " + cp)
         continue
     perms.append(full)
+# ---- Phase 3 native modules (bundled app files only): permissions they need, nothing more ----
+p3_own = (cfg.get("offline") or {}).get("mode") == "html"
+p3 = (nat.get("modules") or {}) if p3_own else {}
+if p3.get("context") and p3.get("contextWifiName"):
+    perms += ["android.permission.ACCESS_WIFI_STATE", "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION"]
+if p3.get("focus"):
+    perms.append("android.permission.PACKAGE_USAGE_STATS")
 perms = list(dict.fromkeys(perms))
 lines = ['<uses-permission android:name="%s"%s/>' % (p, ' tools:ignore="ProtectedPermissions"' if p == "android.permission.PACKAGE_USAGE_STATS" else "") for p in perms]
 if f.get("downloads", True):
@@ -188,10 +195,25 @@ if host and cfg.get("navigation", {}).get("deepLinks", True):
     deep = '<intent-filter android:autoVerify="true"><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="https" android:host="%s"/></intent-filter>' % host
 # Custom-scheme callback (<packageName>://...) so OAuth flows opened in a secure browser tab return to this APK.
 deep += '<intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="%s"/></intent-filter>' % pkg.lower()
+own_mode = (cfg.get("offline") or {}).get("mode") == "html"
+mods = nat.get("modules") or {}
+if own_mode and mods.get("launcher"):
+    # Home app: HOME intent filter + package visibility for launchable apps only (no QUERY_ALL_PACKAGES).
+    deep += '<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/><category android:name="android.intent.category.DEFAULT"/></intent-filter>'
+    m = m.replace("<queries>", '<queries>\n        <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>', 1)
+    print("::notice title=Native modules::Launcher module on: the app can be chosen as the home app.")
+if own_mode and mods.get("store"):
+    print("::notice title=Native modules::Storage module on: NativeBridge.storage keeps data in an on-device database.")
 m = m.replace("<!--AF_DEEPLINKS-->", deep)
 svc = ""
 if provider == "beams":
     svc = '<service android:name=".BeamsMessagingService" android:exported="false"><intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT"/></intent-filter></service>'
+if p3.get("focus"):
+    svc += '<service android:name=".FocusNotificationService" android:exported="true" android:label="@string/app_name" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"><intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter></service>'
+    print("::notice title=Native modules::Focus module on: usage access and notification filtering (the user grants both in Android Settings).")
+if p3.get("widgets"):
+    svc += '<receiver android:name=".HomeWidget" android:exported="true" android:label="@string/app_name"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter><meta-data android:name="android.appwidget.provider" android:resource="@xml/af_widget_info"/></receiver>'
+    print("::notice title=Native modules::Widgets module on: a home-screen widget is included.")
 m = m.replace("<!--AF_SERVICES-->", svc)
 open(mpath, "w", encoding="utf-8").write(m)
 
@@ -633,46 +655,96 @@ if OFF.get("mode") == "bundled":
     print("::notice title=Bundled site::" + str(b_st["pages"]) + " pages and " + str(b_st["files"]) + " files (" + str(round(b_st["total"] / 1048576.0, 1)) + " MB) are packed inside the app, " + str(len(b_failed)) + " failed.")
     B_POOL.shutdown()
 
-# ---- Own HTML (an uploaded .html or .zip is the whole app) ----
+# ---- Own HTML / app files (the uploaded bundle is the whole app) ----
+# Bundled into app/src/main/assets/www and served from https://appassets.androidplatform.net/ by WebViewAssetLoader.
+WWW = "app/src/main/assets/www"
+if os.path.isdir(WWW):
+    import shutil as _sh
+    _sh.rmtree(WWW)  # never mix files from an earlier build
 if (cfg.get("offline") or {}).get("mode") == "html":
-    import zipfile, shutil
-    O_KIND = ((cfg.get("offline") or {}).get("own") or {}).get("kind")
+    import zipfile, shutil, hashlib, stat
+    OWN = (cfg.get("offline") or {}).get("own") or {}
+    O_KIND = OWN.get("kind")
     O_SRC = sys.argv[1][:-5] + ".own"
-    O_DIR = os.path.join(ASSETS, "own")
-    os.makedirs(O_DIR, exist_ok=True)
+    MAX_FILES, MAX_UNPACKED = 5000, 150 * 1024 * 1024
+    def own_fail(msg):
+        print("::error title=App files::" + msg)
+        sys.exit(1)
+    if OWN.get("url"):
+        if not re.match(r"^https://(eu-)?uploads\.zite\.com/", OWN["url"]):
+            own_fail("The app files URL is not an AppForge upload.")
+        try:
+            data = fetch(OWN["url"])
+        except Exception as e:
+            own_fail("Could not download the app files: " + str(e))
+        if hashlib.sha256(data).hexdigest() != (OWN.get("sha256") or "").lower():
+            own_fail("The downloaded app files do not match their checksum. Add them again in the Offline step.")
+        open(O_SRC, "wb").write(data)
+        O_KIND = "zip"
     if not os.path.exists(O_SRC):
-        print("::error title=Own HTML::The uploaded file did not reach the build. Upload it again in the Offline step.")
-        sys.exit(1)
+        own_fail("The uploaded file did not reach the build. Upload it again in the Offline step.")
+    os.makedirs(WWW, exist_ok=True)
+    def safe_rel(n):
+        n = n.replace("\\", "/")
+        if n.startswith("/") or re.match(r"^[A-Za-z]:", n) or any(ord(ch) < 32 for ch in n):
+            return None
+        parts = [p_ for p_ in n.split("/") if p_ not in ("", ".")]
+        if not parts or ".." in parts:
+            return None
+        return parts
     if O_KIND == "zip":
-        with zipfile.ZipFile(O_SRC) as zf:
-            infos = [i for i in zf.infolist() if not i.is_dir() and not i.filename.startswith("__MACOSX/") and not os.path.basename(i.filename).startswith(".")]
-            if sum(i.file_size for i in infos) > 80 * 1024 * 1024:
-                print("::error title=Own HTML::The ZIP is bigger than 80 MB once unpacked.")
-                sys.exit(1)
-            names = [i.filename.replace("\\", "/") for i in infos]
-            prefix = ""
-            if "index.html" not in names:
-                tops = set(n.split("/")[0] for n in names if "/" in n)
-                if len(tops) == 1:
-                    top = list(tops)[0] + "/"
-                    if all(n.startswith(top) for n in names):
-                        prefix = top
-            for i, n in zip(infos, names):
-                rel = n[len(prefix):] if prefix and n.startswith(prefix) else n
-                parts = [p for p in rel.split("/") if p not in ("", ".")]
-                if not parts or ".." in parts:
-                    continue
-                out = os.path.join(O_DIR, *parts)
-                os.makedirs(os.path.dirname(out), exist_ok=True)
-                with zf.open(i) as s_, open(out, "wb") as d_:
-                    shutil.copyfileobj(s_, d_)
+        try:
+            zf = zipfile.ZipFile(O_SRC)
+            bad_member = zf.testzip()
+        except zipfile.BadZipFile:
+            own_fail("The ZIP is corrupt or not a ZIP file.")
+        if bad_member:
+            own_fail("The ZIP is corrupt (" + bad_member + " fails its CRC check).")
+        infos = [i for i in zf.infolist() if not i.is_dir() and not i.filename.startswith("__MACOSX/") and not os.path.basename(i.filename).startswith(".")]
+        if len(infos) > MAX_FILES:
+            own_fail("The ZIP has more than " + str(MAX_FILES) + " files.")
+        if sum(i.file_size for i in infos) > MAX_UNPACKED:
+            own_fail("The ZIP is bigger than 150 MB once unpacked.")
+        for i in infos:
+            if stat.S_ISLNK(i.external_attr >> 16):
+                own_fail("The ZIP contains a symbolic link (" + i.filename + "). Links are not allowed.")
+            if safe_rel(i.filename) is None:
+                own_fail("Unsafe path in the ZIP: " + i.filename)
+            if i.compress_size > 0 and i.file_size > 1024 * 1024 and i.file_size / i.compress_size > 200:
+                own_fail("Suspicious compression ratio for " + i.filename + " (possible ZIP bomb).")
+        names = [i.filename.replace("\\", "/") for i in infos]
+        prefix = ""
+        if "index.html" not in names and (OWN.get("startPage") or "index.html") not in names:
+            tops = set(n.split("/")[0] for n in names if "/" in n)
+            if len(tops) == 1:
+                top = list(tops)[0] + "/"
+                if all(n.startswith(top) for n in names):
+                    prefix = top
+        root = os.path.realpath(WWW)
+        written = 0
+        for i, n in zip(infos, names):
+            parts = safe_rel(n[len(prefix):] if prefix else n)
+            out = os.path.realpath(os.path.join(WWW, *parts))
+            if not out.startswith(root + os.sep):
+                own_fail("Unsafe path in the ZIP: " + n)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with zf.open(i) as s_, open(out, "wb") as d_:
+                while True:
+                    chunk = s_.read(1 << 20)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_UNPACKED:
+                        own_fail("The ZIP is bigger than 150 MB once unpacked.")
+                    d_.write(chunk)
     else:
-        shutil.copyfile(O_SRC, os.path.join(O_DIR, "index.html"))
-    if not os.path.exists(os.path.join(O_DIR, "index.html")):
-        print("::error title=Own HTML::No index.html was found. Put an index.html at the top of your ZIP.")
-        sys.exit(1)
-    o_count = sum(len(fs) for _, _, fs in os.walk(O_DIR))
-    print("::notice title=Own HTML::" + str(o_count) + " files are packed inside the app and open with no internet.")
+        shutil.copyfile(O_SRC, os.path.join(WWW, "index.html"))
+    START = OWN.get("startPage") or "index.html"
+    if safe_rel(START) is None or not os.path.isfile(os.path.join(WWW, *safe_rel(START))):
+        own_fail("The start page " + START + " was not found in your files.")
+    o_count = sum(len(fs) for _, _, fs in os.walk(WWW))
+    o_size = sum(os.path.getsize(os.path.join(d, f_)) for d, _, fs in os.walk(WWW) for f_ in fs)
+    print("::notice title=App files::" + str(o_count) + " files (" + str(round(o_size / 1048576.0, 1)) + " MB) are packed in assets/www and open with no internet. Start page: " + START)
 
 # ---- Offline page + bundled files ----
 open(os.path.join(ASSETS, "offline.html"), "w", encoding="utf-8").write(cfg.get("offlineHtml") or "<h1>Offline</h1>")

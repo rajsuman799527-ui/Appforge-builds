@@ -666,7 +666,7 @@ if (cfg.get("offline") or {}).get("mode") == "html":
     OWN = (cfg.get("offline") or {}).get("own") or {}
     O_KIND = OWN.get("kind")
     O_SRC = sys.argv[1][:-5] + ".own"
-    MAX_FILES, MAX_UNPACKED = 5000, 150 * 1024 * 1024
+    MAX_FILES, MAX_UNPACKED = 5000, 500 * 1024 * 1024
     def own_fail(msg):
         print("::error title=App files::" + msg)
         sys.exit(1)
@@ -674,7 +674,19 @@ if (cfg.get("offline") or {}).get("mode") == "html":
         if not re.match(r"^https://(eu-)?uploads\.zite\.com/", OWN["url"]):
             own_fail("The app files URL is not an AppForge upload.")
         try:
-            data = fetch(OWN["url"])
+            urls = OWN.get("parts") or [OWN["url"]]
+            for u in urls:
+                if not re.match(r"^https://(eu-)?uploads\.zite\.com/", u):
+                    own_fail("An app files part URL is not an AppForge upload.")
+            def fetch_retry(u):
+                for t_ in range(4):
+                    try:
+                        return urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "AppForge-Builder"}), timeout=180).read()
+                    except Exception as e_:
+                        if t_ == 3:
+                            raise e_
+            data = b"".join(fetch_retry(u) for u in urls)
+            print("::notice title=App files::Downloaded " + str(len(urls)) + " part(s), " + str(round(len(data) / 1048576.0, 1)) + " MB")
         except Exception as e:
             own_fail("Could not download the app files: " + str(e))
         if hashlib.sha256(data).hexdigest() != (OWN.get("sha256") or "").lower():
@@ -704,7 +716,7 @@ if (cfg.get("offline") or {}).get("mode") == "html":
         if len(infos) > MAX_FILES:
             own_fail("The ZIP has more than " + str(MAX_FILES) + " files.")
         if sum(i.file_size for i in infos) > MAX_UNPACKED:
-            own_fail("The ZIP is bigger than 150 MB once unpacked.")
+            own_fail("The ZIP is bigger than 500 MB once unpacked.")
         for i in infos:
             if stat.S_ISLNK(i.external_attr >> 16):
                 own_fail("The ZIP contains a symbolic link (" + i.filename + "). Links are not allowed.")
@@ -735,10 +747,67 @@ if (cfg.get("offline") or {}).get("mode") == "html":
                         break
                     written += len(chunk)
                     if written > MAX_UNPACKED:
-                        own_fail("The ZIP is bigger than 150 MB once unpacked.")
+                        own_fail("The ZIP is bigger than 500 MB once unpacked.")
                     d_.write(chunk)
     else:
         shutil.copyfile(O_SRC, os.path.join(WWW, "index.html"))
+    # ---- Split files: name.zip.001 / name.part1 are joined in order, checked, and unzipped if a ZIP ----
+    SPLITS = dict((s_.get("path"), (s_.get("sha256") or "").lower()) for s_ in (OWN.get("splits") or []))
+    def split_key(fn):
+        m_ = re.match(r"^(.+)[.]([0-9]{3})$", fn) or re.match(r"^(.+)[.][Pp][Aa][Rr][Tt]([0-9]+)$", fn)
+        return (m_.group(1), int(m_.group(2))) if m_ else None
+    s_groups = {}
+    for d, _, fs in os.walk(WWW):
+        for f_ in fs:
+            k_ = split_key(f_)
+            if k_:
+                s_groups.setdefault(os.path.join(d, k_[0]), []).append((k_[1], os.path.join(d, f_)))
+    for target, plist in sorted(s_groups.items()):
+        plist.sort()
+        rel = os.path.relpath(target, WWW).replace(os.sep, "/")
+        nums = [n_ for n_, _ in plist]
+        if nums != list(range(nums[0], nums[0] + len(nums))):
+            own_fail("Split file " + rel + " is missing a part (found parts " + ", ".join(str(n_) for n_ in nums) + ").")
+        h_ = hashlib.sha256()
+        with open(target, "wb") as d_:
+            for _, p_ in plist:
+                with open(p_, "rb") as s_:
+                    for chunk in iter(lambda: s_.read(1 << 20), b""):
+                        h_.update(chunk)
+                        d_.write(chunk)
+        for _, p_ in plist:
+            os.remove(p_)
+        want = SPLITS.get(rel, "")
+        if not want:
+            own_fail("Split file " + rel + " has no checksum. Press Pack and save files again in the Offline step.")
+        if h_.hexdigest() != want:
+            own_fail("Split file " + rel + " does not match its checksum after joining. Add all its parts again.")
+        if zipfile.is_zipfile(target):
+            dest = os.path.dirname(target)
+            droot = os.path.realpath(dest)
+            sz_ = zipfile.ZipFile(target)
+            if sz_.testzip():
+                own_fail("The joined ZIP " + rel + " is corrupt.")
+            s_infos = [i for i in sz_.infolist() if not i.is_dir() and not i.filename.startswith("__MACOSX/") and not os.path.basename(i.filename).startswith(".")]
+            if sum(i.file_size for i in s_infos) > MAX_UNPACKED:
+                own_fail("The joined ZIP " + rel + " is bigger than 500 MB once unpacked.")
+            for i in s_infos:
+                if stat.S_ISLNK(i.external_attr >> 16):
+                    own_fail("The joined ZIP " + rel + " contains a symbolic link.")
+                parts = safe_rel(i.filename)
+                if parts is None:
+                    own_fail("Unsafe path in " + rel + ": " + i.filename)
+                out = os.path.realpath(os.path.join(dest, *parts))
+                if not out.startswith(droot + os.sep):
+                    own_fail("Unsafe path in " + rel + ": " + i.filename)
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                with sz_.open(i) as s_, open(out, "wb") as d_:
+                    shutil.copyfileobj(s_, d_, 1 << 20)
+            sz_.close()
+            os.remove(target)
+            print("::notice title=Split files::Joined " + str(len(plist)) + " parts of " + rel + ", checksum OK, unzipped " + str(len(s_infos)) + " files.")
+        else:
+            print("::notice title=Split files::Joined " + str(len(plist)) + " parts into " + rel + ", checksum OK.")
     START = OWN.get("startPage") or "index.html"
     if safe_rel(START) is None or not os.path.isfile(os.path.join(WWW, *safe_rel(START))):
         own_fail("The start page " + START + " was not found in your files.")

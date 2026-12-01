@@ -33,7 +33,7 @@ jobs:
           SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SM" ] || SM="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n1)"
           yes | "$SM" --licenses > /dev/null || true
-          "$SM" "platforms;android-34" "build-tools;34.0.0" "platform-tools" > /dev/null || echo "::warning::SDK packages will be fetched by Gradle"
+          "$SM" "platforms;android-35" "build-tools;35.0.0" "platform-tools" > /dev/null || echo "::warning::SDK packages will be fetched by Gradle"
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

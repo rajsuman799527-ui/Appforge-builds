@@ -10,6 +10,14 @@ on:
         description: "debug | release | aab"
         required: true
         default: "debug"
+      keystore:
+        description: "AppForge signing key id (empty = repo KEYSTORE_* secrets)"
+        required: false
+        default: ""
+      key_alias:
+        description: "Key alias for the AppForge signing key"
+        required: false
+        default: ""
 permissions:
   contents: write
 jobs:
@@ -57,11 +65,16 @@ jobs:
       - name: Signing
         if: inputs.build_type != 'debug'
         env:
-          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
-          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KS_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          KS_B64: ${{ inputs.keystore != '' && secrets[format('AF_KS_{0}_B64', inputs.keystore)] || secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ inputs.keystore != '' && secrets[format('AF_KS_{0}_PASS', inputs.keystore)] || secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ inputs.key_alias != '' && inputs.key_alias || secrets.KEY_ALIAS }}
+          KS_KEY_PASS: ${{ inputs.keystore != '' && secrets[format('AF_KS_{0}_KEYPASS', inputs.keystore)] || secrets.KEY_PASSWORD }}
+          KS_WANTED: ${{ inputs.keystore }}
         run: |
+          if [ -n "$KS_WANTED" ] && [ -z "$KS_B64" ]; then
+            echo "::error title=Signing key missing::The AppForge signing key secrets were not found in this repo. Start the build again from AppForge."
+            exit 1
+          fi
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > release.keystore
             echo "KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
